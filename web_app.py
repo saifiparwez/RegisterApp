@@ -22,60 +22,21 @@ MODEL_NAME = "gemini-3.5-flash-lite"
 
 
 # ---------------------------------------------------------------------------
-# Security & Authentication Helpers
+# Security, Authentication & Database Setup
 # ---------------------------------------------------------------------------
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
 
-def get_credentials():
+def get_default_credentials():
     username = st.secrets.get("APP_USERNAME", "admin") if "APP_USERNAME" in st.secrets else "admin"
     password = st.secrets.get("APP_PASSWORD", "ChangeMe@2026") if "APP_PASSWORD" in st.secrets else "ChangeMe@2026"
-    return username, hash_password(password)
+    recovery_key = st.secrets.get("RECOVERY_KEY", "RESET-2026") if "RECOVERY_KEY" in st.secrets else "RESET-2026"
+    return username, password, recovery_key
 
 
-def init_session():
-    if "authenticated" not in st.session_state:
-        st.session_state["authenticated"] = False
-    if "user" not in st.session_state:
-        st.session_state["user"] = None
-
-
-def render_login_screen():
-    st.markdown("<br><br>", unsafe_allow_html=True)
-    _, col, _ = st.columns([1, 1.3, 1])
-    with col:
-        st.markdown(
-            "<h2 style='text-align: center; margin-bottom: 0;'>Register Digitization Portal</h2>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            "<p style='text-align: center; color: #6c757d;'>Authorized Personnel Only — Please sign in to continue.</p>",
-            unsafe_allow_html=True,
-        )
-        st.divider()
-
-        with st.form("enterprise_login_form", clear_on_submit=False):
-            username = st.text_input("Username", placeholder="Enter your username")
-            password = st.text_input("Password", type="password", placeholder="Enter your password")
-            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-
-            if submitted:
-                valid_user, valid_hash = get_credentials()
-                if username.strip() == valid_user and hash_password(password) == valid_hash:
-                    st.session_state["authenticated"] = True
-                    st.session_state["user"] = username.strip()
-                    st.rerun()
-                else:
-                    st.error("Invalid username or password. Please verify your credentials.")
-
-        st.caption("For access requests or password resets, contact your system administrator.")
-
-
-# ---------------------------------------------------------------------------
-# Database Layer (SQLite with Schema-Safe Logging)
-# ---------------------------------------------------------------------------
 def init_db():
+    default_user, default_pass, _ = get_default_credentials()
     with sqlite3.connect(DB_FILE) as conn:
         conn.execute(
             """
@@ -88,9 +49,114 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+            """
+        )
+        # Seed default admin user if table is empty
+        existing = conn.execute(
+            "SELECT username FROM app_users WHERE username = ?", (default_user,)
+        ).fetchone()
+        if not existing:
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            conn.execute(
+                "INSERT INTO app_users (username, password_hash, updated_at_utc) VALUES (?, ?, ?)",
+                (default_user, hash_password(default_pass), now_utc),
+            )
         conn.commit()
 
 
+def verify_login(username: str, password: str) -> bool:
+    with sqlite3.connect(DB_FILE) as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM app_users WHERE username = ?", (username.strip(),)
+        ).fetchone()
+    return bool(row and row[0] == hash_password(password))
+
+
+def update_user_password(username: str, new_password: str) -> bool:
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with sqlite3.connect(DB_FILE) as conn:
+        cur = conn.execute(
+            "UPDATE app_users SET password_hash = ?, updated_at_utc = ? WHERE username = ?",
+            (hash_password(new_password), now_utc, username.strip()),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def init_session():
+    if "authenticated" not in st.session_state:
+        st.session_state["authenticated"] = False
+    if "user" not in st.session_state:
+        st.session_state["user"] = None
+
+
+# ---------------------------------------------------------------------------
+# Login & Forgot Password UI
+# ---------------------------------------------------------------------------
+def render_login_screen():
+    st.markdown("<br>", unsafe_allow_html=True)
+    _, col, _ = st.columns([1, 1.4, 1])
+    with col:
+        st.markdown(
+            "<h2 style='text-align: center; margin-bottom: 0;'>Register Digitization Portal</h2>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            "<p style='text-align: center; color: #6c757d;'>Authorized Personnel Only</p>",
+            unsafe_allow_html=True,
+        )
+        st.divider()
+
+        login_tab, forgot_tab = st.tabs(["Sign In", "Forgot Password?"])
+
+        with login_tab:
+            with st.form("enterprise_login_form", clear_on_submit=False):
+                username = st.text_input("Username", placeholder="Enter your username")
+                password = st.text_input("Password", type="password", placeholder="Enter your password")
+                submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+
+                if submitted:
+                    if verify_login(username, password):
+                        st.session_state["authenticated"] = True
+                        st.session_state["user"] = username.strip()
+                        st.rerun()
+                    else:
+                        st.error("Invalid username or password. Please verify your credentials.")
+
+        with forgot_tab:
+            st.caption("Use the organization's Recovery Key to reset your password.")
+            with st.form("forgot_password_form", clear_on_submit=True):
+                reset_user = st.text_input("Username", placeholder="e.g., admin")
+                recovery_input = st.text_input("Recovery Key", type="password", placeholder="Enter Recovery Key")
+                new_pass = st.text_input("New Password", type="password", placeholder="Minimum 6 characters")
+                confirm_pass = st.text_input("Confirm New Password", type="password", placeholder="Re-enter new password")
+                reset_submitted = st.form_submit_button("Reset Password", type="primary", use_container_width=True)
+
+                if reset_submitted:
+                    _, _, valid_recovery_key = get_default_credentials()
+                    if recovery_input != valid_recovery_key:
+                        st.error("Invalid Recovery Key. Contact your system administrator.")
+                    elif len(new_pass) < 6:
+                        st.error("New password must be at least 6 characters long.")
+                    elif new_pass != confirm_pass:
+                        st.error("Passwords do not match.")
+                    else:
+                        if update_user_password(reset_user, new_pass):
+                            st.success("Password reset successfully! Please switch to the Sign In tab.")
+                        else:
+                            st.error("Username not found.")
+
+
+# ---------------------------------------------------------------------------
+# Database Logging Layer
+# ---------------------------------------------------------------------------
 def save_records(df: pd.DataFrame, filename: str, uploaded_by: str):
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     df_to_save = df.copy()
@@ -154,12 +220,12 @@ def dataframe_to_excel_bytes(df: pd.DataFrame) -> bytes:
 # ---------------------------------------------------------------------------
 # Application Entry Point
 # ---------------------------------------------------------------------------
+init_db()
 init_session()
+
 if not st.session_state["authenticated"]:
     render_login_screen()
     st.stop()
-
-init_db()
 
 # Sidebar
 api_key = st.secrets.get("GEMINI_API_KEY") if "GEMINI_API_KEY" in st.secrets else None
@@ -169,6 +235,25 @@ with st.sidebar:
         st.session_state["authenticated"] = False
         st.session_state["user"] = None
         st.rerun()
+
+    st.divider()
+    with st.expander("Change Password"):
+        with st.form("change_password_form", clear_on_submit=True):
+            curr_pw = st.text_input("Current Password", type="password")
+            new_pw = st.text_input("New Password", type="password")
+            conf_pw = st.text_input("Confirm New Password", type="password")
+            change_btn = st.form_submit_button("Update Password", use_container_width=True)
+
+            if change_btn:
+                if not verify_login(st.session_state["user"], curr_pw):
+                    st.error("Current password is incorrect.")
+                elif len(new_pw) < 6:
+                    st.error("New password must be at least 6 characters.")
+                elif new_pw != conf_pw:
+                    st.error("New passwords do not match.")
+                else:
+                    update_user_password(st.session_state["user"], new_pw)
+                    st.success("Password updated successfully!")
 
     st.divider()
     st.subheader("Configuration")
